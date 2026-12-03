@@ -245,11 +245,13 @@ def _manual_complete_stats(pid: int, month: Optional[str] = None,
     scheduled = 0
     manual = 0
     completion_name = db.COMPLETION_PROCESS_NAME      # 2026-11：具备验收
-    # 🔴 2026-11-12 去重：手动完成会同时写「具备验收行」+「99 痕迹行」（同一笔），
-    #    同 (plan_date, manager) 已有具备验收行时，99 行不再重复计入。
-    _comp_keys = {
-        (str(n.get("plan_date") or "")[:10], str(n.get("manager") or "").strip())
-        for n in (plans or []) if n.get("process_name") == completion_name
+    # 🔴 2026-12-03（方案 A）：99 痕迹行只在「该月无任何真实排产行」时计入 →
+    #    同项目 + 同月（99 行取 plan_date 的 'YYYY-MM'）+ 同负责人存在 order 1..11 行 → 99 不计。
+    #    （等价于列表 / 排名口径；红线：纯手动完成项目仍计入）
+    _sched_months = {
+        (str(n.get("plan_month") or ""), str(n.get("manager") or "").strip())
+        for n in (plans or [])
+        if 1 <= int(n.get("process_order") or 0) <= 11
     }
     for n in plans or []:
         order = int(n.get("process_order") or 0)
@@ -262,9 +264,9 @@ def _manual_complete_stats(pid: int, month: Optional[str] = None,
         if not is_manual_row and not (1 <= order <= 11):
             continue
         if is_manual_row:
-            key = (str(n.get("plan_date") or "")[:10], str(n.get("manager") or "").strip())
-            if key in _comp_keys:
-                continue      # 该笔已由「具备验收」行计入，避免双倍
+            _m = str(n.get("plan_date") or "")[:7]
+            if _m and (_m, str(n.get("manager") or "").strip()) in _sched_months:
+                continue      # 该月已有真实排产行 → 99 痕迹行不计入（避免与导入数据叠加）
         qty = int((actuals.get(n.get("id"), {}) or {}).get("actual_qty", 0) or 0)
         if exclude_date and str(n.get("plan_date") or "")[:10] == exclude_date:
             qty = 0

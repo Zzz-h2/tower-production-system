@@ -828,9 +828,20 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT project_id FROM process_node_plans "
-                "WHERE process_order BETWEEN %s AND %s",
-                (SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX),
+                # 🔴 2026-12-03（方案 A 配套）：`has_schedule_plan_ever`（历史是否真上传过排产）
+                #    也要**排除手动完成补出来的 1..11 行**，否则「只做过手动完成」的项目会被
+                #    误判为「曾上传排产」（QA 断言 A2：手动完成后 ever 必须为 False）。
+                #    判定与 `_month_schedule_ids` 同源：同 (project, plan_date, manager) 存在 99 痕迹行
+                #    → 这些 1..11 行是手动补录，不算上传证据。
+                "SELECT DISTINCT x.project_id FROM process_node_plans x "
+                "WHERE x.process_order BETWEEN %s AND %s "
+                "  AND NOT EXISTS ("
+                "      SELECT 1 FROM process_node_plans c "
+                "      WHERE c.project_id = x.project_id "
+                "        AND c.process_order = %s "
+                "        AND c.plan_date = x.plan_date "
+                "        AND c.manager <=> x.manager)",
+                (SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX, MANUAL_COMPLETE_ORDER),
             )
             has_schedule_ids = {int(r["project_id"]) for r in cur.fetchall()}
 
@@ -914,17 +925,31 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
         #    两者代表同一笔完成量。若都计入会**双倍计数**（completed_sets=2×套数、remaining 少算）。
         #    去重规则：同 (plan_date, manager) 已存在「具备验收」行时，99 行不再重复计入；
         #    老数据（只有 99、没有 11 行）仍照常计入。
-        _comp_keys = {
-            (str(n.get("plan_date") or "")[:10], str(n.get("manager") or "").strip())
-            for n in plans if n.get("process_name") == COMPLETION_PROCESS_NAME
+        # 🔴 2026-12-03（方案 A，用户拍板）：99 痕迹行**只在「该月完全没有真实排产行」时**才计入完成。
+        #    某月一旦有真实排产（order 1..11，同项目 + 同月 + 同负责人），99 行不再计入 ——
+        #    否则「先手动完成补录、后又导入同月排产」会把两笔完成叠加
+        #    （实测过的反例：99 qty=3 + 导入验收 plan=2/actual=0 → 旧口径 progress 60% / completed 3，
+        #     期望 0% / 0）。
+        #    ⚠️ 红线：**该月无任何 1..11 行**（纯手动完成项目）时 99 照常计入，不能被误剔。
+        #    月份口径：99 行 plan_month 恒为 NULL，其归属月 = plan_date 的 'YYYY-MM'。
+        _sched_months = {
+            (str(n.get("plan_month") or ""), str(n.get("manager") or "").strip())
+            for n in plans
+            if SCHEDULE_ORDER_MIN <= int(n.get("process_order") or 0) <= SCHEDULE_ORDER_MAX
         }
-        comp_plans = [
-            n for n in plans
-            if n.get("process_name") == COMPLETION_PROCESS_NAME
-            or (int(n.get("process_order") or 0) == MANUAL_COMPLETE_ORDER
-                and (str(n.get("plan_date") or "")[:10], str(n.get("manager") or "").strip())
-                not in _comp_keys)
-        ]
+
+        def _counts_toward_completion(n: dict) -> bool:
+            """该计划行是否计入「完成套数 / 整体进度」。"""
+            if n.get("process_name") == COMPLETION_PROCESS_NAME:
+                return True          # 具备验收行永远计入
+            if int(n.get("process_order") or 0) != MANUAL_COMPLETE_ORDER:
+                return False         # 其它工序不参与完成口径
+            _m = str(n.get("plan_date") or "")[:7]
+            if not _m:
+                return True          # 无完成日期 → 无法判月，保留旧行为（计入）
+            return (_m, str(n.get("manager") or "").strip()) not in _sched_months
+
+        comp_plans = [n for n in plans if _counts_toward_completion(n)]
         att_plan_qty = sum(int(n["plan_qty"] or 0) for n in comp_plans)
         att_actual_qty = sum(
             int(actuals.get(n["id"], {}).get("actual_qty", 0) or 0)

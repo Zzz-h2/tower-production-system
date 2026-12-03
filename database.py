@@ -48,8 +48,8 @@ def _month_scope(alias: str, month: str | None, args: list,
     """排产归属月过滤片段（**仅用于读取**，命中时向 args 追加 1~2 个 month 参数）。
 
     口径（用户 2026-10-10 确认）：
-      - 写入 = 导入即整体覆盖（不分月份，见 insert_node_plans），主表只保留最新一份排产计划；
-        本片段**只决定"读哪一份 / 读哪些行"**，绝不用于删除或归档条件。
+      - 写入 = **按月隔离**（2026-12-03 起，见 insert_node_plans）：每个月的排产行独立存在，
+        导入只替换目标月；本片段决定"读哪一个月"。
       - ``month`` 指定时保留两类行：
         ① ``plan_month = 本月``   —— 本月导入（或被本月导入覆盖）的排产计划；
         ② ``plan_month IS NULL``  —— 「未标注月」行：独立工序 90/91、历史未标注排产行，
@@ -694,7 +694,7 @@ def get_config(key: str) -> Optional[str]:
 def insert_node_plans(project_id: int, plans: list[dict], manager: str | None = None,
                       durations: list[dict] | None = None,
                       plan_month: str | None = None) -> int:
-    """清空该项目（指定负责人名下）的节点计划，再批量插入新计划（覆盖式导入）。
+    """清空该项目（指定负责人名下、**指定月份**）的节点计划，再批量插入新计划（按月覆盖式导入）。
 
     多负责人（v6.0）：manager 非 None 时，删除与插入都**只作用于该负责人名下**，
     实现「各负责人分别导入、互不覆盖、互不影响」；
@@ -706,16 +706,19 @@ def insert_node_plans(project_id: int, plans: list[dict], manager: str | None = 
       - 被本次替换掉的行先原样存入 process_node_plans_history 再删除（替换而非销毁），
         历史月份明细可回溯、可恢复（backend/scripts/restore_schedule_month.py）。
 
-    v7.4 按月隔离（重大语义变更）：
-      - **导入即整体覆盖**：删除范围 = `项目[+负责人]` 的全部排产工序行（**不分月份**），
-        新计划直接替换旧计划——绝不在原有基础上叠加。
-        即「上月排产不会被保留成两套」，重新导入后该项目只存在本次这一份排产计划；
-      - 被替换掉的旧行**先原样归档**到 process_node_plans_history（保留其原归属月 plan_month）
-        再删除，历史月份明细仍可回溯、可按月恢复（backend/scripts/restore_schedule_month.py）；
-      - plan_month 只用于**标记 + 读取口径**：判断「该项目本月是否上传过排产」、
-        详情页只展示「本月计划」（`plan_month = 本月 OR plan_month IS NULL`）。
-        因此「上月已存在的项目，本月不重新导入」时，旧计划不会被当作本月结果展示，
-        而是提示「历史结转」，等本月导入才成为当月计划。
+    🔴 2026-12-03 用户口径（**取代 v7.4 的「导入即整体覆盖」**）：**按月隔离 / 历史月自动锁定**
+      - 删除范围 = `项目[+负责人] + 目标月`（见下方 del_cond 的三条 OR）：
+        `plan_month = 目标月` ∨ (`plan_month IS NULL` ∧ `plan_date` 落在目标月) ∨ (`plan_month IS NULL` ∧ `plan_date IS NULL`)；
+      - **其他月份的行一律不动、不归档、不删** —— 月份结束后该月数据即锁定为历史，
+        下个月导入不会再清空它（用户原话：「11 月结束后 11 月数据自动锁定为历史」）；
+      - 同一月份重复导入 = 覆盖该月（只有一套该月行，旧行进归档）；
+      - 被替换掉的旧行先原样归档到 process_node_plans_history（保留原 plan_month），可回溯/可恢复
+        （backend/scripts/restore_schedule_month.py）；
+      - 白名单用 `process_order BETWEEN 1 AND 11`：**不碰 90/91（独立工序）与 99（手动完成痕迹行）**；
+      - `plan_month` 为 None（老调用）时保持旧行为（清空全部 1..11 行）—— 已知唯一调用方
+        `routers/schedule_import.py` 总会传月份。
+      - 读取侧 `_month_scope` 按 `plan_month` 过滤 → 切到 11 月看到的就是 11 月那份，
+        切到 12 月只看到 12 月那份（互不影响）。
 
     Args:
         project_id: 项目ID
@@ -742,24 +745,43 @@ def insert_node_plans(project_id: int, plans: list[dict], manager: str | None = 
             # 删除范围：**该项目[+负责人]的全部排产工序行（不分月份）** —— 导入 = 整体覆盖。
             # 指定 manager 时只覆盖该负责人名的部分（其他负责人的计划各自独立、不动），
             # 独立工序 90/91 与手动完成占位行 99 也一律不动（process_name 白名单排除）。
+            # 🔴 2026-12-03 用户口径（**推翻 v7.4 的「整体覆盖」**）：
+            #    「月度数据按月隔离 —— 月份结束后该月自动锁定为历史，不被后续月份导入影响；
+            #      新月份是全新的一个月，也不受以前月份影响」。
+            #    因此删除范围**收窄到本次导入的目标月**，其他月份的行原样保留（不归档、不删）。
+            #
+            # 白名单用 `process_order BETWEEN 1 AND 11`（**不用 process_name**）：
+            #   这样天然不动 process_order=99（手动完成痕迹行）与 90/91（独立工序）——
+            #   它们的清理另有入口（见 delete_manual_complete / sync_independent_plans），
+            #   排产导入不得越权删除。
             del_cond = (
                 "project_id = %s "
-                "AND process_name NOT IN (%s, %s)"
+                "AND process_order BETWEEN %s AND %s"
             )
-            del_args: list = [project_id, INDEPENDENT_PROCESS_NAMES[0], INDEPENDENT_PROCESS_NAMES[1]]
+            del_args: list = [project_id, SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX]
             if manager is not None:
                 # 指定负责人：只替换该负责人名下的排产工序行。
                 # 同时吸收「历史未拆分(NULL)行」——避免同一批数据既算在 NULL 又算在新负责人名下
                 # 导致汇总视图 plan_qty 翻倍。首个导入的负责人会接管这些历史行。
                 del_cond += " AND (manager <=> %s OR manager IS NULL)"
                 del_args.append(str(manager).strip())
-            # ⚠️ 这里刻意**不加**月份作用域：排产导入是「整体覆盖」，不是按月追加。
-            #    曾经 v7.4 一度按 (项目 | 月份) 收窄删除范围，结果是主表同时留下上年月与本月的
-            #    两套计划（= 在原有基础上补充），与业务预期「导入即覆盖」相反，已回退。
+            if month_val:
+                # 月份三态（三条 OR 缺一不可）：
+                #   ① plan_month = 目标月        —— 明确归属本月的行
+                #   ② plan_month IS NULL 且 plan_date 落在目标月 —— 历史未标注月的行（迁移前的存量数据）
+                #   ③ plan_month IS NULL 且 plan_date IS NULL     —— 无月无日的行（算当前批，否则永久残留）
+                del_cond += (
+                    " AND (plan_month = %s"
+                    "      OR (plan_month IS NULL AND DATE_FORMAT(plan_date, '%%Y-%%m') = %s)"
+                    "      OR (plan_month IS NULL AND plan_date IS NULL))"
+                )
+                del_args.extend([month_val, month_val])
+            # else: month_val 为 None（老调用/未传月）→ **保持旧行为**（清空该项目全部 1..11 行），
+            #       避免破坏未知调用方；已知的唯一调用方（routers/schedule_import.py）总是传入月份。
 
 
             # v7.2：删除前先按**完全相同的 WHERE**归档一份（归档集合 == 删除集合，不重不漏）。
-            # 因为是「整体覆盖」，被本次导入替换掉的旧计划（含其他月份的）全部进归档 → 可回溯/可恢复。
+            # 2026-12-03 起删除范围已按月收窄 → **只有目标月的旧行进归档**，历史月份既不删也不归档。
             cursor.execute(f"SELECT COUNT(*) AS c FROM process_node_plans WHERE {del_cond}",
                            tuple(del_args))
             _will_delete = int(cursor.fetchone()['c'] or 0)
@@ -775,11 +797,20 @@ def insert_node_plans(project_id: int, plans: list[dict], manager: str | None = 
             # ① 删除前按 (process_name, plan_date, manager) 快照既有实际进度；
             # ② 重建后按同键把进度回挂到新行（行未被改动的进度不丢）；
             # ③ 清理旧 plan 行（含历史遗留孤儿）的 actual。
-            snap_cond = "pnp.project_id = %s AND pnp.process_name NOT IN (%s, %s)"
-            snap_args: list = [project_id, INDEPENDENT_PROCESS_NAMES[0], INDEPENDENT_PROCESS_NAMES[1]]
+            # 进度快照范围必须与删除范围**完全一致**（同样按月收窄），否则会把其它月份的
+            # 已填报进度也快照进来、并在回挂时错挂到本月新行上 → 历史月进度被"搬移"。
+            snap_cond = "pnp.project_id = %s AND pnp.process_order BETWEEN %s AND %s"
+            snap_args: list = [project_id, SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX]
             if manager is not None:
                 snap_cond += " AND (pnp.manager <=> %s OR pnp.manager IS NULL)"
                 snap_args.append(str(manager).strip())
+            if month_val:
+                snap_cond += (
+                    " AND (pnp.plan_month = %s"
+                    "      OR (pnp.plan_month IS NULL AND DATE_FORMAT(pnp.plan_date, '%%Y-%%m') = %s)"
+                    "      OR (pnp.plan_month IS NULL AND pnp.plan_date IS NULL))"
+                )
+                snap_args.extend([month_val, month_val])
 
             cursor.execute(
                 "SELECT pnp.process_name, pnp.plan_date, pnp.manager, nap.actual_qty, nap.report_date "
@@ -807,11 +838,15 @@ def insert_node_plans(project_id: int, plans: list[dict], manager: str | None = 
 
             # 工序时长表（按套）与 plan 行同范围覆盖式重建，避免重导残留孤儿行
             # 与 del_cond 同口径：不分月份整体覆盖（导入 = 覆盖而非补充）
+            # 工序时长表同口径按月隔离（表里有 plan_month 列；无 process_order 列 → 用 _month_scope
+            # 的 with_manual_order=False 分支，避免 1054 Unknown column）。
             dur_cond = "project_id = %s"
             dur_args: list = [project_id]
             if manager is not None:
                 dur_cond += " AND (manager <=> %s OR manager IS NULL)"
                 dur_args.append(str(manager).strip())
+            if month_val:
+                dur_cond += _month_scope("", month_val, dur_args, with_manual_order=False)
             cursor.execute(f"DELETE FROM project_process_durations WHERE {dur_cond}", tuple(dur_args))
 
 
@@ -2126,13 +2161,13 @@ def get_attachment_plans_by_month(month_start: str, month_end: str, month: str |
                        OR (pnp.process_order = %s AND NOT EXISTS (
                              SELECT 1 FROM process_node_plans c
                              WHERE c.project_id = pnp.project_id
-                               AND c.process_name = %s
-                               AND c.plan_date = pnp.plan_date
+                               AND c.process_order BETWEEN %s AND %s
+                               AND c.plan_month = DATE_FORMAT(pnp.plan_date, '%%Y-%%m')
                                AND c.manager <=> pnp.manager)))
                   AND pnp.plan_date >= %s AND pnp.plan_date < %s
             """
             params: list = [COMPLETION_PROCESS_NAME, MANUAL_COMPLETE_ORDER,
-                            COMPLETION_PROCESS_NAME, month_start, month_end]
+                            SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX, month_start, month_end]
             if month:
                 sql += " AND DATE_FORMAT(p.created_at, '%%Y-%%m') = %s"
                 params.append(month)
@@ -2333,7 +2368,7 @@ def get_ranking_manager_rows_by_month(month: str,
             #    ⚠️ 占位符顺序必须与 SQL 文本一致：today_select → pids → 完成口径常量 → 月份作用域
             actual_args: list = (today_arg + list(pids)
                                  + [COMPLETION_PROCESS_NAME, MANUAL_COMPLETE_ORDER,
-                                    COMPLETION_PROCESS_NAME])
+                                    SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX])
             actual_month_sql = _month_scope("pnp.", month, actual_args)
             cur.execute(f"""
                 SELECT pnp.project_id, pnp.manager, SUM(nap.actual_qty) AS total_actual
@@ -2345,8 +2380,8 @@ def get_ranking_manager_rows_by_month(month: str,
                        OR (pnp.process_order = %s AND NOT EXISTS (
                              SELECT 1 FROM process_node_plans c
                              WHERE c.project_id = pnp.project_id
-                               AND c.process_name = %s
-                               AND c.plan_date = pnp.plan_date
+                               AND c.process_order BETWEEN %s AND %s
+                               AND c.plan_month = DATE_FORMAT(pnp.plan_date, '%%Y-%%m')
                                AND c.manager <=> pnp.manager)))
                   AND pnp.manager IS NOT NULL
                   {actual_month_sql}
@@ -2436,8 +2471,8 @@ def get_ranking_summary_by_month(month: str, big_area_person: str | None = None)
                               OR (pnp.process_order = {MANUAL_COMPLETE_ORDER} AND NOT EXISTS (
                                     SELECT 1 FROM process_node_plans c
                                     WHERE c.project_id = pnp.project_id
-                                      AND c.process_name = '{COMPLETION_PROCESS_NAME}'
-                                      AND c.plan_date = pnp.plan_date
+                                      AND c.process_order BETWEEN {SCHEDULE_ORDER_MIN} AND {SCHEDULE_ORDER_MAX}
+                                      AND c.plan_month = DATE_FORMAT(pnp.plan_date, '%Y-%m')
                                       AND c.manager <=> pnp.manager)))
                     JOIN node_actual_progress nap ON nap.node_plan_id = pnp.id
                     WHERE DATE_FORMAT(p.created_at, '%%Y-%%m') = %s
