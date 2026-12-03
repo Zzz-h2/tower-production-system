@@ -1315,7 +1315,12 @@ def split_managers(delivery_person: str | None) -> list[str]:
 
 
 def get_manager_plan_sets_from_schedule(project_id: int, plan_month: str) -> list[dict]:
-    """从排产行推导各负责人的「计划套数」（2026-12-03：修「多负责人未申报 → 排名计划恒为 0」）。
+    """从排产行推导各负责人的「排产规模」（**仅用于判断本次导入了哪些负责人 / 有没有排产**）。
+
+    ⚠️ 2026-12-03 21:29 用户口径变更：**计划套数不再来自排产行**，而来自调度令（项目月计划），
+    按负责人均分（见 `split_plan_evenly` / `sync_manager_plans_from_schedule`）。
+    本函数返回的 monthly_plan 只是「该人该月每道工序 SUM(plan_qty) 的最大值」，
+    可用于展示/诊断，**不得作为排名 total_plan 的来源**。
 
     🔴 口径（**不是行数，也不是各行相加**）：
       同一负责人、同一项目、同一 plan_month 下：
@@ -1364,98 +1369,120 @@ def sync_manager_plans_from_schedule(project_id: int, plan_month: str,
                                      project_monthly_plan: int = 0) -> dict:
     """排产导入后**按负责人回写** project_manager_plans（upsert 覆盖，不累加）。
 
-    为什么需要：排产导入是「按负责人分别导入」的，但 `project_manager_plans` 原先**只在
-    前端显式填了 monthly_plan 时才写**。多负责人项目一旦没人申报，排名第 4 步组装时
-    走到 `else: plan = 0` → 每个负责人计划套数恒为 0（生产 pid=305 就是这个现象）。
+    🔴 计划套数的**唯一来源 = 调度令**（用户口径 2026-12-03 21:29）：
+      「该排名表展示采用的数据为**调度令**的数据，但实际完成套数采用排产计划中验收的数据」。
+      因此本函数**不再**用「各工序 SUM(plan_qty) 的最大值」当套数（那会出现
+      pid=311 排产填 7 套、调度令 6 套 → 排名合计比项目列表多 1 的问题）。
 
-    取值优先级（每个 manager 独立判定）：
-      1. `explicit_plan > 0` 且该 manager 就是本次导入的负责人 → 用显式申报值（方案P 独立申报优先）；
-      2. 否则用排产行推导值（见 `get_manager_plan_sets_from_schedule`）。
+    取值规则（逐个负责人）：
+      1. 前端导入弹窗显式填了 `monthly_plan>0` 且是该负责人 → 用显式值（人工申报优先）；
+      2. 该月已有申报（人工在「多负责人管理」填的，或此前导入回写的）→ **不覆盖**（保留人工值）；
+      3. 否则 → 项目月计划**均分**：`split_plan_evenly(月计划, 项目负责人列表)`
+         （6÷3 → 2/2/2；5÷2 → 3/2，余数给靠前的负责人），保证 Σ各人 == 项目月计划。
+
+    排产行（`get_manager_plan_sets_from_schedule`）只用于**判断本次导入了哪些负责人**，
+    不再参与套数计算。
 
     Args:
         project_id: 项目 ID
         plan_month: 排产归属月 'YYYY-MM'
-        manager: 本次导入归属的负责人；None = 本次导入未指定（单人/未拆分场景）
-        explicit_plan: 前端在导入弹窗里填写的该负责人申报计划数（0=未填）
-        project_monthly_plan: 项目的本月计划数（仅用于求和校验 WARN，不参与写入）
+        manager: 本次导入归属的负责人；None = 未指定（只回写项目全部负责人里缺申报的那些）
+        explicit_plan: 导入弹窗里填的该负责人计划数（0=未填）
+        project_monthly_plan: 调用方已知的项目计划数（仅当库里取不到时兜底）
 
     Returns:
-        dict: {'items': [{'manager','monthly_plan'}], 'sum': int, 'total': int, 'mismatch': bool}
-              ``sum`` = 本次写入的负责人合计；``total`` = 库内该项目全部负责人合计；
-              ``mismatch=True`` 表示 **total** ≠ 项目本月计划（只告警，不阻断导入）
+        dict: {'items': [{'manager','monthly_plan','source'}], 'sum': int, 'total': int,
+               'mismatch': bool, 'month_plan': int}
+              ``sum`` = 本次实际写入的合计；``total`` = 该项目**当月生效**的各人合计；
+              ``mismatch=True`` 表示 total ≠ 项目月计划（人工申报造成时只 WARN，不阻断）
     """
-    derived = get_manager_plan_sets_from_schedule(project_id, plan_month)
-    if not derived:
-        return {"items": [], "sum": 0, "mismatch": False}
-
-    mgr_val = str(manager).strip() if manager and str(manager).strip() else None
     mth_val = str(plan_month).strip()[:7] if plan_month and str(plan_month).strip() else None
+    mgr_val = str(manager).strip() if manager and str(manager).strip() else None
+
+    # 项目负责人列表（delivery_person 按 / 拆分）
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT delivery_person FROM projects WHERE id = %s", (int(project_id),))
+            row = cur.fetchone()
+        dp = str(row["delivery_person"] or "").strip() if row else ""
+    finally:
+        conn.close()
+    names = split_managers(dp) or ([dp] if dp else [])
+    if mgr_val and mgr_val not in names:
+        names = names + [mgr_val]
+
+    # 项目月计划（调度令口径：dispatch_records 优先，否则 projects.monthly_plan）
+    month_plan = get_project_month_plan(project_id, mth_val) if mth_val else int(project_monthly_plan or 0)
+    if not month_plan:
+        month_plan = int(project_monthly_plan or 0)
+
+    # 均分基准 + 现有申报（该月 ∪ NULL 历史，当月优先）
+    share = split_plan_evenly(month_plan, names)
+    existing = get_manager_monthly_plan_map(project_id, month=mth_val) if mth_val else {}
+
     targets: list[dict] = []
-    for d in derived:
-        name = d["manager"]
-        if mgr_val is not None and name != mgr_val:
-            continue          # 只回写本次导入涉及的负责人，避免覆盖其他人的申报
-        val = int(d["monthly_plan"] or 0)
-        if mgr_val is not None and name == mgr_val and int(explicit_plan or 0) > 0:
-            val = int(explicit_plan)          # 显式申报优先
-        targets.append({"manager": name, "monthly_plan": val})
+    to_write: list[dict] = []
+    effective: dict[str, int] = dict(share)
+    for nm in names:
+        if mgr_val is not None and nm != mgr_val:
+            continue                       # 只回写本次导入涉及的负责人（其余人的申报保持不动）
+        if nm in existing:
+            val, src = int(existing[nm] or 0), "existing"        # 已有申报 → 不覆盖
+        elif mgr_val is not None and nm == mgr_val and int(explicit_plan or 0) > 0:
+            val, src = int(explicit_plan), "manual_explicit"
+            to_write.append({"manager": nm, "monthly_plan": val})
+        else:
+            val, src = int(share.get(nm, 0)), "even_split"
+            to_write.append({"manager": nm, "monthly_plan": val})
+        effective[nm] = val
+        targets.append({"manager": nm, "monthly_plan": val, "source": src})
 
-    if not targets:
-        return {"items": [], "sum": 0, "mismatch": False}
-
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            # 带 plan_month 写入：唯一键 (project_id, manager, plan_month) → 同月覆盖、跨月并存
-            cur.executemany(
-                "INSERT INTO project_manager_plans (project_id, manager, plan_month, monthly_plan) "
-                "VALUES (%s, %s, %s, %s) "
-                "ON DUPLICATE KEY UPDATE monthly_plan = VALUES(monthly_plan)",
-                [(int(project_id), t["manager"], mth_val, max(0, int(t["monthly_plan"] or 0)))
-                 for t in targets],
-            )
-        conn.commit()
-    except Exception:
+    if to_write:
+        conn = get_connection()
         try:
-            conn.rollback()
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO project_manager_plans (project_id, manager, plan_month, monthly_plan) "
+                    "VALUES (%s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE monthly_plan = VALUES(monthly_plan)",
+                    [(int(project_id), t["manager"], mth_val, max(0, int(t["monthly_plan"] or 0)))
+                     for t in to_write],
+                )
+            conn.commit()
         except Exception:
-            pass
-        raise
-    finally:
-        conn.close()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
-    # 校验口径：**写入后库里该项目的各负责人合计**（不是"本次导入这几个人"的合计）——
-    # 多负责人是「一个人一次导入」，只看本次会误报（第 1 个人导入时 2≠6，其实是"还没导完"）。
-    db_total = 0
+    # 校验：按「当月生效值」（申报优先、其余均分）求和，与项目月计划比对
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # 校验范围 = 该月申报（当月优先；当月没有的行回退到 NULL 历史申报）
-            cur.execute(
-                "SELECT COALESCE(SUM(pmp.monthly_plan), 0) AS s FROM project_manager_plans pmp "
-                "WHERE pmp.project_id = %s "
-                "  AND (pmp.plan_month = %s "
-                "       OR (pmp.plan_month IS NULL AND NOT EXISTS ("
-                "             SELECT 1 FROM project_manager_plans x "
-                "             WHERE x.project_id = pmp.project_id AND x.manager = pmp.manager "
-                "               AND x.plan_month = %s)))",
-                (int(project_id), mth_val, mth_val),
-            )
-            db_total = int(cur.fetchone()["s"] or 0)
+            cur.execute("SELECT delivery_person FROM projects WHERE id = %s", (int(project_id),))
+            r2 = cur.fetchone()
     finally:
         conn.close()
-    wrote = sum(int(t["monthly_plan"] or 0) for t in targets)
-    pmax = int(project_monthly_plan or 0)
-    mismatch = bool(pmax > 0 and db_total != pmax)
+    all_names = split_managers(str(r2["delivery_person"] or "").strip()) if r2 else []
+    if all_names:
+        eff_map = dict(split_plan_evenly(month_plan, all_names))
+        eff_map.update({k: v for k, v in effective.items() if k in all_names})
+        db_total = sum(int(v or 0) for v in eff_map.values())
+    else:
+        db_total = sum(int(v or 0) for v in effective.values())
+    wrote = sum(int(t["monthly_plan"] or 0) for t in to_write)
+    mismatch = bool(month_plan > 0 and db_total != month_plan)
     if mismatch:
-        # 只告警不阻断：允许"项目 6 套但分配方式不同"或"还有负责人没导入"这两种情况
         logging.getLogger(__name__).warning(
-            "排产导入后负责人计划合计与项目计划不一致：project=%s month=%s Σ库内各人=%s 项目=%s",
-            project_id, plan_month, db_total, pmax,
+            "排产导入后各负责人计划合计与项目月计划不一致：project=%s month=%s Σ各人=%s 月计划=%s",
+            project_id, mth_val, db_total, month_plan,
         )
-    # sum  = 本次写入的这几个人的合计（响应里给人看"这次导了几套"）
-    # total= 库里该项目全部负责人的合计（用于校验，也是排名实际取到的总数）
-    return {"items": targets, "sum": wrote, "total": db_total, "mismatch": mismatch}
+    return {"items": targets, "sum": wrote, "total": db_total,
+            "mismatch": mismatch, "month_plan": month_plan}
 
 
 def upsert_manager_monthly_plan(project_id: int, manager: str, monthly_plan: int,
@@ -2401,6 +2428,74 @@ def get_actuals_by_node_ids(node_ids: list[int]) -> dict:
         conn.close()
 
 
+def split_plan_evenly(total_plan: int, names: list[str]) -> dict[str, int]:
+    """把「项目月计划套数（调度令）」按负责人**均分**：``Σ各人 == total_plan`` 恒成立。
+
+    用户口径（2026-12-03 21:29）：「该排名表展示采用的数据为调度令的数据，但实际完成套数
+    采用排产计划中验收的数据」。即 **计划套数来自调度令**，与排产行的 plan_qty 无关 ——
+    排产行只用来判断「该项目本月有没有排产 / 哪些负责人参与」。
+
+    拆分规则：
+      - 单负责人 → 全额
+      - 多负责人 → ``base = total // n``，余数 ``r = total % n`` 分摊给**前 r 个人**（各 +1），
+        即 6 ÷ 3 → 2/2/2；5 ÷ 2 → 3/2（按 delivery_person 顺序，前者多拿 1 套）
+
+    Args:
+        total_plan: 项目月计划套数（可为 0；负数按 0 处理）
+        names: 负责人列表（``split_managers(delivery_person)`` 的结果，已去重保序）
+
+    Returns:
+        dict[str, int]: ``{负责人: 计划套数}``；``names`` 为空时返回 ``{}``
+    """
+    total = max(0, int(total_plan or 0))
+    uniq: list[str] = []
+    for nm in names or []:
+        nm = str(nm or "").strip()
+        if nm and nm not in uniq:
+            uniq.append(nm)
+    if not uniq:
+        return {}
+    n = len(uniq)
+    base, rem = divmod(total, n)
+    return {nm: base + (1 if idx < rem else 0) for idx, nm in enumerate(uniq)}
+
+
+def get_project_month_plan(project_id: int, plan_month: str | None = None,
+                          conn=None) -> int:
+    """取项目「某月的计划套数」（调度令口径）：优先 ``dispatch_records.monthly_plan``，
+    否则回退 ``projects.monthly_plan``（与排名第 1 步的 ``COALESCE(d.monthly_plan, p.monthly_plan)`` 同源）。
+
+    Args:
+        project_id: 项目 ID
+        plan_month: 'YYYY-MM'；None/空 = 不加调度令月份条件（只用 projects.monthly_plan）
+        conn: 可选的已持有连接（传入则不关闭，由调用方负责）
+
+    Returns:
+        int: 计划套数（0 表示未设置）
+    """
+    own = conn is None
+    conn = get_connection() if own else conn
+    m = str(plan_month).strip()[:7] if plan_month and str(plan_month).strip() else None
+    try:
+        with conn.cursor() as cur:
+            if m:
+                cur.execute(
+                    "SELECT COALESCE(d.monthly_plan, p.monthly_plan, 0) AS plan "
+                    "FROM projects p LEFT JOIN dispatch_records d "
+                    "       ON d.project_id = p.id AND d.plan_month = %s "
+                    "WHERE p.id = %s",
+                    (m, int(project_id)),
+                )
+            else:
+                cur.execute("SELECT COALESCE(monthly_plan, 0) AS plan FROM projects WHERE id = %s",
+                            (int(project_id),))
+            row = cur.fetchone()
+            return int(row["plan"] or 0) if row else 0
+    finally:
+        if own:
+            conn.close()
+
+
 def get_delivery_persons_by_projects(project_ids: list[int]) -> dict[int, str]:
     """批量取项目交付负责人：{project_id: delivery_person}（跳过空负责人）。
 
@@ -2520,12 +2615,23 @@ def get_ranking_manager_rows_by_month(month: str,
             #    且 EXISTS 写在 WHERE 里不会造成行重复（不会虚增 plan_qty）。
             sched_exists_sql = ""
             if month:
+                # ⚠️ 与 `get_month_schedule_project_ids`（项目列表 / 手动完成守卫）**同一判据**：
+                #    「该月有真实排产行」必须**排除手动完成补出来的 1..11 行**
+                #    （同 project + plan_date + manager 存在 99 痕迹行 → 那是补录，不是排产上传）。
+                #    否则会出现：手工完成的项目在列表里不算本月、在排名里却算本月 →
+                #    Σ排名 ≠ Σ列表（QA 复核 D2 构造出的边界）。
                 sched_exists_sql = (
                     "   OR EXISTS (\n"
                     "        SELECT 1 FROM process_node_plans n\n"
                     "        WHERE n.project_id = p.id\n"
                     "          AND n.process_order BETWEEN 1 AND 11\n"
                     "          AND n.plan_month = %s\n"
+                    "          AND NOT EXISTS (\n"
+                    "              SELECT 1 FROM process_node_plans c\n"
+                    "              WHERE c.project_id = n.project_id\n"
+                    "                AND c.process_order = 99\n"
+                    "                AND c.plan_date = n.plan_date\n"
+                    "                AND c.manager <=> n.manager)\n"
                     "      )\n"
                 )
                 params.append(month)
@@ -2626,15 +2732,14 @@ def get_ranking_manager_rows_by_month(month: str,
                 raw_person = str(p["delivery_person"] or "").strip()
                 names = split_managers(raw_person) or ([raw_person] if raw_person else [])
                 proj_plan = int(p["project_monthly_plan"] or 0)
+                # 🔴 2026-12-03 用户口径修正：**计划套数来自调度令**（项目月计划），按负责人拆分。
+                #    · 有申报（人工在「多负责人管理」填的，或导入时回写的）→ 用申报值；
+                #    · 无申报 → **均分兜底**（单人也走这条，等于全额），不再是 0。
+                #    这样同一项目 Σ(各人 total_plan) == 项目月计划（除非有人工申报造成偏离）。
+                share = split_plan_evenly(proj_plan, names)
                 for nm in names:
                     key = (pid, nm)
-                    if key in declared:
-                        plan = declared[key]
-                    elif len(names) == 1:
-                        # 单人项目且未单独申报 → 回退用项目整体计划数（向后兼容）
-                        plan = proj_plan
-                    else:
-                        plan = 0
+                    plan = declared[key] if key in declared else share.get(nm, 0)
                     act = actuals.get(key) or {}
                     rows.append({
                         "project_id": pid,
@@ -2696,7 +2801,7 @@ def get_ranking_summary_by_month(month: str, big_area_person: str | None = None)
                                     SELECT 1 FROM process_node_plans c
                                     WHERE c.project_id = pnp.project_id
                                       AND c.process_order BETWEEN {SCHEDULE_ORDER_MIN} AND {SCHEDULE_ORDER_MAX}
-                                      AND c.plan_month = DATE_FORMAT(pnp.plan_date, '%Y-%m')
+                                      AND c.plan_month = DATE_FORMAT(pnp.plan_date, '%%Y-%%m')
                                       AND c.manager <=> pnp.manager)))
                     JOIN node_actual_progress nap ON nap.node_plan_id = pnp.id
                     WHERE DATE_FORMAT(p.created_at, '%%Y-%%m') = %s

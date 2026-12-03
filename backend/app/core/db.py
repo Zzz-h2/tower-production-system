@@ -555,9 +555,13 @@ def get_all_persons(big_area_person: str | None = None,
                     "WHERE p.delivery_person IS NOT NULL AND TRIM(p.delivery_person) <> '' "
                     "  AND (DATE_FORMAT(p.created_at, '%%Y-%%m') = %s "
                     "       OR EXISTS (SELECT 1 FROM dispatch_records d "
-                    "                  WHERE d.project_id = p.id AND d.plan_month = %s))"
+                    "                  WHERE d.project_id = p.id AND d.plan_month = %s) "
+                    # 2026-12-03：与项目列表同源 —— 该月有真实排产行的项目，其负责人也要出现在下拉里
+                    "       OR EXISTS (SELECT 1 FROM process_node_plans n "
+                    "                  WHERE n.project_id = p.id AND n.plan_month = %s "
+                    "                    AND n.process_order BETWEEN 1 AND 11))"
                 )
-                params: list = [month_key, month_key]
+                params: list = [month_key, month_key, month_key]
                 if big_area_person:
                     sql += " AND p.big_area_person = %s"
                     params.append(big_area_person)
@@ -770,7 +774,14 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
     if month:
         rec_map = get_dispatch_records(month)
         created_ids = {p["id"] for p in rows if str(p.get("created_at", ""))[:7] == month}
-        keep_ids = created_ids | set(rec_map.keys())
+        # 🔴 2026-12-03：**该月有真实排产行**的项目也算当月（与出品排名第 1 步、排产总览同源）。
+        #    背景：按月隔离后项目可以「9/10/11 月建档、12 月才导入排产」，且当月没有调度令记录；
+        #    原先只认 created_at ∪ dispatch，这类项目在列表里根本不存在 →
+        #    ① 排产总览「本月已上传」少算、② 排名与列表的项目集合不一致（Σ计划对不上）。
+        #    `get_month_schedule_project_ids` 内部已排除「手动完成补出来的 1..11 行」，不会把
+        #    纯手动完成项目误判为「本月已上传排产」。
+        sched_ids = get_month_schedule_project_ids(month)
+        keep_ids = created_ids | set(rec_map.keys()) | set(sched_ids)
         rows = [p for p in rows if p["id"] in keep_ids]
 
         # 月度口径覆盖：必须在下方 compute_real_overdue / KPI 汇总之前生效

@@ -76,8 +76,9 @@ async def import_schedule(pid: int, file: UploadFile = File(...),
     plan_val = int(monthly_plan or 0)
 
     # 🔴 2026-12-03：**导入后按负责人回写 project_manager_plans**（修「多负责人未申报 → 排名计划恒为 0」）。
-    #   口径 = 该负责人该月「每道工序 SUM(plan_qty) 的最大值」（工序可因日期不同被拆成多行；
-    #   不同工序不能相加，否则 22 = 22 个「工序·套」而不是 22 套）。
+    #   口径 = **调度令（项目月计划）按负责人均分**（2026-12-03 21:29 用户口径）：
+    #   单人=全额；多人 base+余数给靠前的人（6÷3→2/2/2、5÷2→3/2），Σ各人 == 项目月计划。
+    #   排产行只用于判断「本月有没有排产 / 哪些负责人参与」，**不再**用 plan_qty 当套数。
     #   · 显式申报（plan_val>0）优先于推导值（方案P 独立申报）；
     #   · upsert 覆盖，不累加（同月重复导入仍是同一套数）；
     #   · 各人合计 ≠ 项目本月计划时只 WARN（写进响应的 warnings），不阻断导入。
@@ -92,7 +93,7 @@ async def import_schedule(pid: int, file: UploadFile = File(...),
         if plan_sync.get("mismatch"):
             warnings.append(
                 f"该项目各负责人计划合计 {plan_sync.get('total')} 套 ≠ 项目本月计划 "
-                f"{int(project.get('monthly_plan') or 0)} 套（可能仍有负责人未导入，已按排产行回写）"
+                f"{int(project.get('monthly_plan') or 0)} 套（可能有人工申报偏离，已按调度令均分回写）"
             )
     elif mgr and plan_val > 0:
         # 0 行导入：没有排产行可推导，保留旧的「仅记录申报值」行为
@@ -105,7 +106,7 @@ async def import_schedule(pid: int, file: UploadFile = File(...),
         "manager": mgr,
         "plan_month": resolved_month,
         "monthly_plan": plan_val if mgr else 0,
-        # 本次导入回写的各负责人计划套数（口径：每道工序 SUM(plan_qty) 的最大值）
+        # 本次导入回写的各负责人计划套数（口径：调度令月计划按负责人均分）
         "manager_plans": plan_sync.get("items") or [],
         "manager_plan_sum": plan_sync.get("sum") or 0,        # 本次导入回写的合计
         "manager_plan_total": plan_sync.get("total") or 0,   # 库内该项目全部负责人合计
