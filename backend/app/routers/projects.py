@@ -514,8 +514,13 @@ class ManagerPlanRequest(BaseModel):
 
 @router.put("/{pid}/managers/{manager}/monthly-plan")
 def set_manager_monthly_plan(pid: int, manager: str, payload: ManagerPlanRequest,
+                             month: Optional[str] = None,
                              user: dict = Depends(require_admin)):
-    """写入/更新「某负责人 对 某项目」申报的本月计划数（方案P：独立申报，不校验求和）。（仅 admin）"""
+    """写入/更新「某负责人 对 某项目」申报的本月计划数（方案P：独立申报，不校验求和）。（仅 admin）
+
+    month（2026-12-03）：申报归属月 'YYYY-MM'。传入 → 写按月记录（跨月互不覆盖）；
+    不传 → 写「历史未按月」记录（plan_month=NULL，读取时作兜底），保持旧行为。
+    """
     project = db.get_project_by_id(pid)
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
@@ -526,8 +531,10 @@ def set_manager_monthly_plan(pid: int, manager: str, payload: ManagerPlanRequest
     val = int(payload.monthly_plan or 0)
     if val < 0:
         raise HTTPException(status_code=400, detail="本月计划数不能为负")
-    db.upsert_manager_monthly_plan(pid, mgr, val)
-    return {"message": f"✅ 已设置负责人「{mgr}」本月计划数为 {val}", "manager": mgr, "monthly_plan": val}
+    mth = (month or "").strip()[:7] or None
+    db.upsert_manager_monthly_plan(pid, mgr, val, plan_month=mth)
+    return {"message": f"✅ 已设置负责人「{mgr}」本月计划数为 {val}",
+            "manager": mgr, "monthly_plan": val, "plan_month": mth}
 
 
 @router.get("/{pid}/node-plans")
@@ -560,7 +567,7 @@ def get_node_plans_overview(pid: int, manager: Optional[str] = None,
 
     if mgr:
         # 单人视图：用该负责人自己申报的本月计划数
-        monthly_plan = int(db.get_manager_monthly_plan_map(pid).get(mgr, 0))
+        monthly_plan = int(db.get_manager_monthly_plan_map(pid, month=mth).get(mgr, 0))
     else:
         # 汇总视图：用项目整体本月计划数
         monthly_plan = int(project.get("monthly_plan") or 0)

@@ -372,16 +372,37 @@ def split_managers(delivery_person: str | None) -> list[str]:
 
 
 @_invalidates_dashboard
-def upsert_manager_monthly_plan(project_id: int, manager: str, monthly_plan: int) -> None:
-    """写入/更新「某负责人 对 某项目」的本月计划数（方案P：独立申报，不校验求和）。"""
+def get_manager_plan_sets_from_schedule(project_id: int, plan_month: str) -> list[dict]:
+    """从排产行推导各负责人计划套数（每道工序 SUM(plan_qty) 的最大值）。"""
+    from database import get_manager_plan_sets_from_schedule as _fn
+    return getattr(_fn, "__wrapped__", _fn)(project_id, plan_month)
+
+
+def sync_manager_plans_from_schedule(project_id: int, plan_month: str,
+                                     manager: str | None = None,
+                                     explicit_plan: int = 0,
+                                     project_monthly_plan: int = 0) -> dict:
+    """导入后按负责人回写 project_manager_plans（upsert 覆盖、不累加；合计不符只 WARN）。"""
+    from database import sync_manager_plans_from_schedule as _fn
+    return getattr(_fn, "__wrapped__", _fn)(project_id, plan_month, manager,
+                                            explicit_plan, project_monthly_plan)
+
+
+def upsert_manager_monthly_plan(project_id: int, manager: str, monthly_plan: int,
+                                plan_month: str | None = None) -> None:
+    """写入/更新「某负责人 对 某项目」的本月计划数（2026-12-03 起带 plan_month 维度）。"""
     from database import upsert_manager_monthly_plan as _fn
-    return getattr(_fn, "__wrapped__", _fn)(project_id, manager, monthly_plan)
+    return getattr(_fn, "__wrapped__", _fn)(project_id, manager, monthly_plan, plan_month)
 
 
-def get_manager_monthly_plan_map(project_id: int) -> dict[str, int]:
-    """取项目各负责人本月计划数映射：{负责人: monthly_plan}（未申报者不在结果中）。"""
+def get_manager_monthly_plan_map(project_id: int, month: str | None = None) -> dict[str, int]:
+    """取项目各负责人本月计划数映射：{负责人: monthly_plan}（未申报者不在结果中）。
+
+    month（2026-12-03）：指定排产归属月时，取「该月申报」∪「NULL 历史申报」，同一负责人当月优先；
+    不传则取该负责人最新一月的申报（历史行为）。
+    """
     from database import get_manager_monthly_plan_map as _fn
-    return getattr(_fn, "__wrapped__", _fn)(project_id)
+    return getattr(_fn, "__wrapped__", _fn)(project_id, month=month)
 
 
 def get_schedule_month_summary(project_id: int, manager: str | None = None) -> dict:

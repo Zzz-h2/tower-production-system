@@ -1314,30 +1314,201 @@ def split_managers(delivery_person: str | None) -> list[str]:
     return result
 
 
-def upsert_manager_monthly_plan(project_id: int, manager: str, monthly_plan: int) -> None:
+def get_manager_plan_sets_from_schedule(project_id: int, plan_month: str) -> list[dict]:
+    """从排产行推导各负责人的「计划套数」（2026-12-03：修「多负责人未申报 → 排名计划恒为 0」）。
+
+    🔴 口径（**不是行数，也不是各行相加**）：
+      同一负责人、同一项目、同一 plan_month 下：
+        ① 先按 **工序**（process_order 1..11）把 `plan_qty` 求和 —— 同一道工序可能因日期不同
+           被拆成多行（例：环缝 12-05 qty1 + 12-06 qty1 → 该工序 2 套）；
+        ② 再取各工序和的 **最大值** —— 不同工序之间不能相加（22 = 22 个「工序·套」，不是 22 套）。
+      即：`plan_sets = MAX(SUM(plan_qty) GROUP BY process_order)`。
+      生产实例（pid=305 明阳湛江徐闻东三，3 负责人、每道工序 2 套、5 道被拆成 2 行）：
+        行数 16/19/20 → 该函数返回 **2 / 2 / 2**（合计 6 = projects.monthly_plan）。
+
+    Args:
+        project_id: 项目 ID
+        plan_month: 排产归属月 'YYYY-MM'
+
+    Returns:
+        list[dict]: ``[{'manager': str, 'monthly_plan': int}]``（按 manager 升序；无排产行时返回 []）
+    """
+    m = str(plan_month or "").strip()
+    if not m:
+        return []
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT manager, MAX(qty) AS monthly_plan FROM ("
+                "    SELECT manager, process_order, SUM(plan_qty) AS qty"
+                "    FROM process_node_plans"
+                "    WHERE project_id = %s AND plan_month = %s"
+                "      AND process_order BETWEEN %s AND %s"
+                "      AND manager IS NOT NULL AND TRIM(manager) <> ''"
+                "    GROUP BY manager, process_order"
+                ") t GROUP BY manager ORDER BY manager",
+                (int(project_id), m, SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX),
+            )
+            return [
+                {"manager": str(r["manager"]).strip(), "monthly_plan": int(r["monthly_plan"] or 0)}
+                for r in cur.fetchall()
+            ]
+    finally:
+        conn.close()
+
+
+def sync_manager_plans_from_schedule(project_id: int, plan_month: str,
+                                     manager: str | None = None,
+                                     explicit_plan: int = 0,
+                                     project_monthly_plan: int = 0) -> dict:
+    """排产导入后**按负责人回写** project_manager_plans（upsert 覆盖，不累加）。
+
+    为什么需要：排产导入是「按负责人分别导入」的，但 `project_manager_plans` 原先**只在
+    前端显式填了 monthly_plan 时才写**。多负责人项目一旦没人申报，排名第 4 步组装时
+    走到 `else: plan = 0` → 每个负责人计划套数恒为 0（生产 pid=305 就是这个现象）。
+
+    取值优先级（每个 manager 独立判定）：
+      1. `explicit_plan > 0` 且该 manager 就是本次导入的负责人 → 用显式申报值（方案P 独立申报优先）；
+      2. 否则用排产行推导值（见 `get_manager_plan_sets_from_schedule`）。
+
+    Args:
+        project_id: 项目 ID
+        plan_month: 排产归属月 'YYYY-MM'
+        manager: 本次导入归属的负责人；None = 本次导入未指定（单人/未拆分场景）
+        explicit_plan: 前端在导入弹窗里填写的该负责人申报计划数（0=未填）
+        project_monthly_plan: 项目的本月计划数（仅用于求和校验 WARN，不参与写入）
+
+    Returns:
+        dict: {'items': [{'manager','monthly_plan'}], 'sum': int, 'total': int, 'mismatch': bool}
+              ``sum`` = 本次写入的负责人合计；``total`` = 库内该项目全部负责人合计；
+              ``mismatch=True`` 表示 **total** ≠ 项目本月计划（只告警，不阻断导入）
+    """
+    derived = get_manager_plan_sets_from_schedule(project_id, plan_month)
+    if not derived:
+        return {"items": [], "sum": 0, "mismatch": False}
+
+    mgr_val = str(manager).strip() if manager and str(manager).strip() else None
+    mth_val = str(plan_month).strip()[:7] if plan_month and str(plan_month).strip() else None
+    targets: list[dict] = []
+    for d in derived:
+        name = d["manager"]
+        if mgr_val is not None and name != mgr_val:
+            continue          # 只回写本次导入涉及的负责人，避免覆盖其他人的申报
+        val = int(d["monthly_plan"] or 0)
+        if mgr_val is not None and name == mgr_val and int(explicit_plan or 0) > 0:
+            val = int(explicit_plan)          # 显式申报优先
+        targets.append({"manager": name, "monthly_plan": val})
+
+    if not targets:
+        return {"items": [], "sum": 0, "mismatch": False}
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            # 带 plan_month 写入：唯一键 (project_id, manager, plan_month) → 同月覆盖、跨月并存
+            cur.executemany(
+                "INSERT INTO project_manager_plans (project_id, manager, plan_month, monthly_plan) "
+                "VALUES (%s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE monthly_plan = VALUES(monthly_plan)",
+                [(int(project_id), t["manager"], mth_val, max(0, int(t["monthly_plan"] or 0)))
+                 for t in targets],
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    # 校验口径：**写入后库里该项目的各负责人合计**（不是"本次导入这几个人"的合计）——
+    # 多负责人是「一个人一次导入」，只看本次会误报（第 1 个人导入时 2≠6，其实是"还没导完"）。
+    db_total = 0
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            # 校验范围 = 该月申报（当月优先；当月没有的行回退到 NULL 历史申报）
+            cur.execute(
+                "SELECT COALESCE(SUM(pmp.monthly_plan), 0) AS s FROM project_manager_plans pmp "
+                "WHERE pmp.project_id = %s "
+                "  AND (pmp.plan_month = %s "
+                "       OR (pmp.plan_month IS NULL AND NOT EXISTS ("
+                "             SELECT 1 FROM project_manager_plans x "
+                "             WHERE x.project_id = pmp.project_id AND x.manager = pmp.manager "
+                "               AND x.plan_month = %s)))",
+                (int(project_id), mth_val, mth_val),
+            )
+            db_total = int(cur.fetchone()["s"] or 0)
+    finally:
+        conn.close()
+    wrote = sum(int(t["monthly_plan"] or 0) for t in targets)
+    pmax = int(project_monthly_plan or 0)
+    mismatch = bool(pmax > 0 and db_total != pmax)
+    if mismatch:
+        # 只告警不阻断：允许"项目 6 套但分配方式不同"或"还有负责人没导入"这两种情况
+        logging.getLogger(__name__).warning(
+            "排产导入后负责人计划合计与项目计划不一致：project=%s month=%s Σ库内各人=%s 项目=%s",
+            project_id, plan_month, db_total, pmax,
+        )
+    # sum  = 本次写入的这几个人的合计（响应里给人看"这次导了几套"）
+    # total= 库里该项目全部负责人的合计（用于校验，也是排名实际取到的总数）
+    return {"items": targets, "sum": wrote, "total": db_total, "mismatch": mismatch}
+
+
+def upsert_manager_monthly_plan(project_id: int, manager: str, monthly_plan: int,
+                                plan_month: str | None = None) -> None:
     """写入/更新「某负责人 对 某项目」的本月计划数（方案P：独立申报，不校验求和）。
+
+    🔴 2026-12-03：新增 **plan_month（排产归属月）** 维度（唯一键 uk_pid_mgr_month =
+    project_id + manager + plan_month）。原因：原表无月份，跨月导入会互相覆盖
+    （11 月导入的申报被 12 月覆盖，回看 11 月排名读到的却是 12 月的值）。
 
     Args:
         project_id: 项目ID
         manager: 负责人姓名
         monthly_plan: 该负责人申报的本月计划数（非负整数）
+        plan_month: 排产归属月 'YYYY-MM'；None = 「历史未按月申报」（写入 plan_month=NULL 的行，
+            读取时作为兜底值，见 get_manager_monthly_plan_map / 排名第 2 步）
     """
     if not str(manager or "").strip():
         raise ValueError("负责人姓名不能为空")
+    mgr = str(manager).strip()
+    val = max(0, int(monthly_plan or 0))
+    mth = str(plan_month).strip()[:7] if plan_month and str(plan_month).strip() else None
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO project_manager_plans (project_id, manager, monthly_plan)
-                VALUES (%s, %s, %s)
-                ON DUPLICATE KEY UPDATE monthly_plan = VALUES(monthly_plan)
-            """, (project_id, str(manager).strip(), max(0, int(monthly_plan or 0))))
+            if mth:
+                cursor.execute(
+                    "INSERT INTO project_manager_plans (project_id, manager, plan_month, monthly_plan) "
+                    "VALUES (%s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE monthly_plan = VALUES(monthly_plan)",
+                    (project_id, mgr, mth, val),
+                )
+            else:
+                # ⚠️ MySQL 唯一索引把 NULL 视为互不相同 → 不能靠 ON DUPLICATE 保证幂等，
+                #    所以「不按月」的旧语义改用 UPDATE-then-INSERT（保持幂等，不产生重复 NULL 行）。
+                cursor.execute(
+                    "UPDATE project_manager_plans SET monthly_plan = %s "
+                    "WHERE project_id = %s AND manager = %s AND plan_month IS NULL",
+                    (val, project_id, mgr),
+                )
+                if int(cursor.rowcount or 0) == 0:
+                    cursor.execute(
+                        "INSERT INTO project_manager_plans (project_id, manager, plan_month, monthly_plan) "
+                        "VALUES (%s, %s, NULL, %s)",
+                        (project_id, mgr, val),
+                    )
             conn.commit()
     finally:
         conn.close()
 
 
-def get_manager_monthly_plan_map(project_id: int, conn: "pymysql.Connection | None" = None) -> dict[str, int]:
+def get_manager_monthly_plan_map(project_id: int, conn: "pymysql.Connection | None" = None,
+                                month: str | None = None) -> dict[str, int]:
     """取项目各负责人的本月计划数映射：{负责人: monthly_plan}。
 
     未申报的负责人不会出现在结果里（调用方用 .get(m, 0) 取默认值 0）。
@@ -1352,13 +1523,37 @@ def get_manager_monthly_plan_map(project_id: int, conn: "pymysql.Connection | No
     """
     own = conn is None
     conn = get_connection() if own else conn
+    mth = str(month).strip()[:7] if month and str(month).strip() else None
     try:
         with conn.cursor() as cursor:
+            if mth:
+                # 指定月：取「该月申报」∪「NULL 历史申报」，同一负责人**当月优先**
+                cursor.execute(
+                    "SELECT manager, monthly_plan, plan_month FROM project_manager_plans "
+                    "WHERE project_id = %s AND (plan_month = %s OR plan_month IS NULL) "
+                    "ORDER BY manager, (plan_month IS NULL) ASC",
+                    (project_id, mth),
+                )
+                out: dict[str, int] = {}
+                for row in cursor.fetchall():
+                    name = row["manager"]
+                    if name in out:
+                        continue          # 已是当月行（NULL 行排在后）→ 忽略兜底
+                    out[name] = int(row["monthly_plan"] or 0)
+                return out
+            # 未指定月（历史行为）：同一负责人有多月申报时取**最新月**；只有 NULL 行则用 NULL
             cursor.execute(
-                "SELECT manager, monthly_plan FROM project_manager_plans WHERE project_id = %s",
+                "SELECT manager, monthly_plan FROM project_manager_plans "
+                "WHERE project_id = %s ORDER BY manager, (plan_month IS NULL) ASC, plan_month DESC",
                 (project_id,),
             )
-            return {row["manager"]: int(row["monthly_plan"] or 0) for row in cursor.fetchall()}
+            latest: dict[str, int] = {}
+            for row in cursor.fetchall():
+                name = row["manager"]
+                if name in latest:
+                    continue
+                latest[name] = int(row["monthly_plan"] or 0)
+            return latest
     finally:
         if own:
             conn.close()
@@ -1425,7 +1620,7 @@ def list_project_managers(project_id: int, month: str | None = None) -> list[dic
 
             # 复用当前已持有的连接（见 get_manager_monthly_plan_map 的 conn 参数说明：
             # 池化后同一请求内再取第 2 条连接，在极端并发下会排队，故共享同一连接）
-            plan_map = get_manager_monthly_plan_map(project_id, conn)
+            plan_map = get_manager_monthly_plan_map(project_id, conn, month=month)
             return [
                 {
                     "manager": nm,
@@ -2313,12 +2508,31 @@ def get_ranking_manager_rows_by_month(month: str,
     try:
         with conn.cursor() as cur:
             ba_sql = " AND p.big_area_person = %s" if big_area_person else ""
-            # 前两个占位符依次是：LEFT JOIN 的快照月份、WHERE 的 created_at 月份
+            # 占位符顺序必须与 SQL 文本一致：① LEFT JOIN 的快照月份 ② WHERE 的 created_at 月份
+            # ③ EXISTS 的排产归属月（仅 month 有值时出现）
             params: list = [month, month]
+
+            # 🔴 2026-12-03 修（用户反馈：按负责人导入 12 月排产后，3 个负责人计划套数显示 0）：
+            #    第 1 步「当月项目」原判据只有 created_at 月 ∪ 该月调度令记录，**漏掉「该月有排产行」**。
+            #    按月隔离上线后，项目完全可以「9/10/11 月建档、12 月才导入排产」（且当月没有调度令记录），
+            #    这类项目进不了集合 → 负责人拿不到 project 行 → total_plan=0 / 完成率显示「—」。
+            #    故补一条 `EXISTS(该月有真实排产行 order 1..11)`；它只「加项目」不「减项目」，
+            #    且 EXISTS 写在 WHERE 里不会造成行重复（不会虚增 plan_qty）。
+            sched_exists_sql = ""
+            if month:
+                sched_exists_sql = (
+                    "   OR EXISTS (\n"
+                    "        SELECT 1 FROM process_node_plans n\n"
+                    "        WHERE n.project_id = p.id\n"
+                    "          AND n.process_order BETWEEN 1 AND 11\n"
+                    "          AND n.plan_month = %s\n"
+                    "      )\n"
+                )
+                params.append(month)
             if big_area_person:
                 params.append(big_area_person)
 
-            # 1) 当月项目：created_at 年月 ∪ dispatch_records.plan_month（命中快照者用该月口径）
+            # 1) 当月项目：created_at 年月 ∪ dispatch_records.plan_month ∪ 该月有排产行
             cur.execute(f"""
                 SELECT p.id AS project_id,
                        p.delivery_person,
@@ -2327,7 +2541,9 @@ def get_ranking_manager_rows_by_month(month: str,
                 LEFT JOIN dispatch_records d
                        ON d.project_id = p.id
                       AND d.plan_month = %s
-                WHERE (DATE_FORMAT(p.created_at, '%%Y-%%m') = %s OR d.id IS NOT NULL)
+                WHERE (DATE_FORMAT(p.created_at, '%%Y-%%m') = %s
+                       OR d.id IS NOT NULL
+{sched_exists_sql}                      )
                   AND p.delivery_person IS NOT NULL AND TRIM(p.delivery_person) <> ''
                   AND p.delivery_person NOT REGEXP '^[0-9]+$'
                   {ba_sql}
@@ -2341,14 +2557,22 @@ def get_ranking_manager_rows_by_month(month: str,
             ph = ", ".join(["%s"] * len(pids))
 
             # 2) 各负责人申报的本月计划数
+            # 🔴 2026-12-03：project_manager_plans 已加 plan_month 维度 → 读「该月申报」∪「NULL 历史申报」，
+            #    同一 (项目, 负责人) 同时存在两种时 **当月优先**（NULL 只作兜底）。
+            #    参数顺序：pids（IN 占位）在前，month 在末尾。
             cur.execute(f"""
-                SELECT project_id, manager, monthly_plan
+                SELECT project_id, manager, monthly_plan, plan_month
                 FROM project_manager_plans
                 WHERE project_id IN ({ph})
-            """, pids)
+                  AND (plan_month = %s OR plan_month IS NULL)
+                ORDER BY project_id, manager, (plan_month IS NULL) ASC
+            """, list(pids) + [month])
             declared: dict[tuple[int, str], int] = {}
             for r in cur.fetchall():
-                declared[(int(r["project_id"]), str(r["manager"]).strip())] = int(r["monthly_plan"] or 0)
+                key = (int(r["project_id"]), str(r["manager"]).strip())
+                if key in declared:
+                    continue              # 当月行已写入（NULL 兜底行排在后）→ 忽略
+                declared[key] = int(r["monthly_plan"] or 0)
 
             # 3) 各负责人名下『具备验收』实际完成量（2026-11 口径；含手动完成 99 行）
             #    判定条件 = process_name == COMPLETION_PROCESS_NAME **OR** process_order == 99：

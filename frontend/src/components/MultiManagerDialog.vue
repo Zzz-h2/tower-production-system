@@ -132,7 +132,9 @@ function onPlanChange(row) {
 async function savePlan(row) {
   if (!auth.isAdmin) return
   try {
-    await setManagerMonthlyPlan(String(props.project.id), row.manager, Number(row._plan) || 0)
+    // 带月份保存（2026-12-03）：各月申报独立，跨月不再互相覆盖
+    await setManagerMonthlyPlan(String(props.project.id), row.manager, Number(row._plan) || 0,
+                                props.month || undefined)
     row.monthly_plan = Number(row._plan) || 0
     ElMessage.success(`已设置「${row.manager}」本月计划数为 ${row.monthly_plan}`)
   } catch (e) {

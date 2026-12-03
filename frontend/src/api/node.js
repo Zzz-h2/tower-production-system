@@ -80,10 +80,11 @@ export const cancelSegmentProgress = (pid, processName, nodeId) =>
 // v7.4：可带 month，使 plan_rows / has_imported 表示「该负责人本月是否已导入排产」
 export const fetchProjectManagers = (pid, month) =>
   http.get(`/projects/${pid}/managers`, { params: month ? { month } : {} })
-export const setManagerMonthlyPlan = (pid, manager, monthlyPlan) =>
+// month（2026-12-03）：申报归属月，带上后各月申报独立（不传=写「历史未按月」兜底记录）
+export const setManagerMonthlyPlan = (pid, manager, monthlyPlan, month) =>
   http.put(`/projects/${pid}/managers/${encodeURIComponent(manager)}/monthly-plan`, {
     monthly_plan: monthlyPlan,
-  })
+  }, { params: month ? { month } : {} })
 
 // 预警（v7.4：可带 month，按排产归属月口径）
 export const fetchAlerts = (pid, month) =>

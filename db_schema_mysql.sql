@@ -243,15 +243,19 @@ CREATE TABLE IF NOT EXISTS users (
 --   - projects.monthly_plan 保持不动，仍为项目整体计划数（项目列表原样展示用）；
 --   - 本表的 monthly_plan 为各负责人独立申报值，【不强制】求和 = projects.monthly_plan（方案P）；
 --   - 汇总视图用 projects.monthly_plan 判定；单人视图用本表对应值判定；
+--   - 🔴 2026-12-03：加 plan_month 维度（唯一键 uk_pid_mgr_month）→ 各月申报独立、跨月不再互相覆盖；
+--     读取口径 = 「该月申报」∪「NULL 历史申报」，同一负责人**当月优先**。
+--     存量 NULL 行（如迁移前 2 行）保持原样，作为历史兜底，不得被写入逻辑清掉或改成本月；
 --   - delivery_person 原样保存（如「张三/李四」），拆分逻辑在应用层按 / 切分。
 -- ============================================================
 CREATE TABLE IF NOT EXISTS project_manager_plans (
     id              INT AUTO_INCREMENT PRIMARY KEY,
     project_id      INT NOT NULL,
     manager         VARCHAR(64) NOT NULL COMMENT '负责人姓名（delivery_person 按 / 拆分后的单个姓名）',
+    plan_month      CHAR(7) NULL COMMENT '排产归属月 YYYY-MM（2026-12-03 新增）；NULL=历史未按月申报（读取时作兜底）',
     monthly_plan    INT NOT NULL DEFAULT 0 COMMENT '该负责人对本项目的本月计划数（独立申报）',
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    UNIQUE KEY uk_pid_mgr (project_id, manager),
+    UNIQUE KEY uk_pid_mgr_month (project_id, manager, plan_month),
     CONSTRAINT fk_pmp_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
