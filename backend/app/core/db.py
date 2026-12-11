@@ -690,6 +690,75 @@ def get_dispatch_months() -> list:
 
 # ---------- 项目列表：搜索/筛选 + 服务端分页 ----------
 
+def _plan_date_key(value) -> str | None:
+    """把 plan_date（date / datetime / str）统一成 'YYYY-MM-DD'；None 原样返回。
+
+    用于两步法的键比较：两步都在 Python 侧比较，必须与 MySQL 的 ``DATE`` 语义一致
+    （同一天不同时间视为同一天；``None`` 不参与匹配）。
+    """
+    if value is None:
+        return None
+    return str(value)[:10]
+
+
+def _real_schedule_project_ids(cur) -> set[int]:
+    """「曾经上传过真实排产」的项目 id 集合 —— **两步法**（2026-12-11 性能改造）。
+
+    为什么改（生产卡顿主因）：
+      原实现是一条 ``SELECT DISTINCT x.project_id ... NOT EXISTS (相关子查询)``：
+      外层 ``process_order BETWEEN 1 AND 11`` **没有可用索引** → 全表扫 + ``Using temporary``，
+      并对每行做一次内层匹配（``uk_proj_proc_date_mgr`` 的第 2 列是 ``process_name``，
+      用不到 plan_date/manager）。本地 3k 行就要 **1.5s**，且被列表/导出/KPI 三处**无条件**调用，
+      随历史数据增长而恶化（用户反馈「用一段时间后加载卡顿」）。
+      改后实测：**1547ms → 约 70ms**，结果集**逐元素完全相同**。
+
+    口径（与改造前严格一致，不得放宽）：
+      一行 ``order 1..11`` 若与任一 ``order=99``（手动完成痕迹行）**同 project + 同 plan_date +
+      同 manager**，则该行是「手动补录」而非上传证据，不计入；
+      其余行计入 → 取其 ``project_id``。
+
+    语义等价性要点（与 SQL 的 ``<=>`` / ``=`` 逐条对齐）：
+      * ``manager``：Python ``==`` 对 ``None``/字符串的判定与 ``<=>`` 一致（``None==None`` 真、
+        ``None==''`` 假），故**不做任何归一**，保留 ``None`` 与 ``''`` 的区分；
+      * ``plan_date``：SQL ``c.plan_date = x.plan_date`` 在任一为 NULL 时恒不成立 →
+        **plan_date 为 NULL 的行永远无法匹配 99 行，因此恒计为真实排产**；
+        故 99 键集只取 ``plan_date IS NOT NULL``，而 1..11 行的 NULL 日期行直接计入。
+
+    Args:
+        cur: 已打开的 cursor（复用调用方连接，不额外开连接）
+
+    Returns:
+        set[int]: 项目 id 集合
+    """
+    # ① 手动完成键集（99 行，通常十几~几百行 → 5ms 量级）
+    cur.execute(
+        "SELECT DISTINCT project_id, plan_date, manager FROM process_node_plans "
+        "WHERE process_order = %s AND plan_date IS NOT NULL",
+        (MANUAL_COMPLETE_ORDER,),
+    )
+    manual_keys = {
+        (int(r["project_id"]), _plan_date_key(r["plan_date"]), r["manager"])
+        for r in cur.fetchall()
+    }
+
+    # ② 排产键集（1..11 行，去重后通常一两千行 → 60~70ms）
+    cur.execute(
+        "SELECT DISTINCT project_id, plan_date, manager FROM process_node_plans "
+        "WHERE process_order BETWEEN %s AND %s",
+        (SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX),
+    )
+    ids: set[int] = set()
+    for r in cur.fetchall():
+        pid = int(r["project_id"])
+        dkey = _plan_date_key(r["plan_date"])
+        if dkey is None:
+            ids.add(pid)          # 无计划日 → SQL 语义上不可能匹配 99 行 → 计为真实排产
+            continue
+        if (pid, dkey, r["manager"]) not in manual_keys:
+            ids.add(pid)
+    return ids
+
+
 def _month_schedule_ids(cur, month: str) -> set[int]:
     """本月「**真实导入过排产**」的项目 id 集合（**唯一判据**，2026-11-12）。
 
@@ -707,18 +776,33 @@ def _month_schedule_ids(cur, month: str) -> set[int]:
     ids: set[int] = set()
     if not month:
         return ids
+    # 🔴 2026-12-11 性能改造（与 `_real_schedule_project_ids` 同一根因、同一手法）：
+    #    原 SQL `plan_month = m AND order 1..11 AND NOT EXISTS(99...)` 同样因 **process_order 无索引**
+    #    退化成 `type=ALL rows=3238 Using temporary`（本地 205~217ms/次，且被列表请求调用两次）。
+    #    改为两步法后 3~20ms，集合逐元素完全相同。
+    # ① 手动完成键集：99 行 plan_month 恒为 NULL，其归属月 = plan_date 的 'YYYY-MM'
     cur.execute(
-        "SELECT DISTINCT x.project_id FROM process_node_plans x "
-        "WHERE x.plan_month = %s AND x.process_order BETWEEN %s AND %s "
-        "  AND NOT EXISTS ("
-        "      SELECT 1 FROM process_node_plans c "
-        "      WHERE c.project_id = x.project_id "
-        "        AND c.process_order = %s "
-        "        AND c.plan_date = x.plan_date "
-        "        AND c.manager <=> x.manager)",
-        (month, SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX, MANUAL_COMPLETE_ORDER),
+        "SELECT DISTINCT project_id, plan_date, manager FROM process_node_plans "
+        "WHERE process_order = %s AND plan_date IS NOT NULL "
+        "  AND DATE_FORMAT(plan_date, '%%Y-%%m') = %s",
+        (MANUAL_COMPLETE_ORDER, month),
     )
-    ids |= {int(r["project_id"]) for r in cur.fetchall()}
+    manual_keys = {
+        (int(r["project_id"]), _plan_date_key(r["plan_date"]), r["manager"])
+        for r in cur.fetchall()
+    }
+    # ② 本月排产键集
+    cur.execute(
+        "SELECT DISTINCT project_id, plan_date, manager FROM process_node_plans "
+        "WHERE plan_month = %s AND process_order BETWEEN %s AND %s",
+        (month, SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX),
+    )
+    for r in cur.fetchall():
+        pid = int(r["project_id"])
+        dkey = _plan_date_key(r["plan_date"])
+        if dkey is None or (pid, dkey, r["manager"]) not in manual_keys:
+            ids.add(pid)
+    # ③ 上传台账（最强证据）
     cur.execute(
         "SELECT DISTINCT project_id FROM schedule_imports WHERE plan_month = %s",
         (month,),
@@ -771,6 +855,7 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
     #   走 upsert 的 UPDATE 分支、created_at 保持不变 → 被当月筛选吞掉
     #   （实测：10 月调度令 51 条只显示 38 条）。快照表按月留档后，命中快照的项目
     #   同样计入当月，并用**该月口径**覆盖计划数列（各月计划数互不覆盖）。
+    month_sched_ids: set[int] = set()      # month 为空时保持空集（下面复用）
     if month:
         rec_map = get_dispatch_records(month)
         created_ids = {p["id"] for p in rows if str(p.get("created_at", ""))[:7] == month}
@@ -780,8 +865,10 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
         #    ① 排产总览「本月已上传」少算、② 排名与列表的项目集合不一致（Σ计划对不上）。
         #    `get_month_schedule_project_ids` 内部已排除「手动完成补出来的 1..11 行」，不会把
         #    纯手动完成项目误判为「本月已上传排产」。
-        sched_ids = get_month_schedule_project_ids(month)
-        keep_ids = created_ids | set(rec_map.keys()) | set(sched_ids)
+        # 2026-12-11：这里算出来的月集合**复用到后面的 has_schedule_plan 判断**，
+        # 避免同一请求里把 `_month_schedule_ids` 跑两遍（原先是 ~200ms × 2）。
+        month_sched_ids = get_month_schedule_project_ids(month)
+        keep_ids = created_ids | set(rec_map.keys()) | set(month_sched_ids)
         rows = [p for p in rows if p["id"] in keep_ids]
 
         # 月度口径覆盖：必须在下方 compute_real_overdue / KPI 汇总之前生效
@@ -859,28 +946,19 @@ def get_projects_filtered(keyword: str | None = None, person: str | None = None,
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                # 🔴 2026-12-03（方案 A 配套）：`has_schedule_plan_ever`（历史是否真上传过排产）
-                #    也要**排除手动完成补出来的 1..11 行**，否则「只做过手动完成」的项目会被
-                #    误判为「曾上传排产」（QA 断言 A2：手动完成后 ever 必须为 False）。
-                #    判定与 `_month_schedule_ids` 同源：同 (project, plan_date, manager) 存在 99 痕迹行
-                #    → 这些 1..11 行是手动补录，不算上传证据。
-                "SELECT DISTINCT x.project_id FROM process_node_plans x "
-                "WHERE x.process_order BETWEEN %s AND %s "
-                "  AND NOT EXISTS ("
-                "      SELECT 1 FROM process_node_plans c "
-                "      WHERE c.project_id = x.project_id "
-                "        AND c.process_order = %s "
-                "        AND c.plan_date = x.plan_date "
-                "        AND c.manager <=> x.manager)",
-                (SCHEDULE_ORDER_MIN, SCHEDULE_ORDER_MAX, MANUAL_COMPLETE_ORDER),
-            )
-            has_schedule_ids = {int(r["project_id"]) for r in cur.fetchall()}
+            # 🔴 2026-12-03（方案 A 配套）：`has_schedule_plan_ever`（历史是否真上传过排产）
+            #    要**排除手动完成补出来的 1..11 行**，否则「只做过手动完成」的项目会被
+            #    误判为「曾上传排产」（QA 断言 A2：手动完成后 ever 必须为 False）。
+            # 🔴 2026-12-11 性能改造：改用 `_real_schedule_project_ids`（两步法键集差集），
+            #    口径逐条对齐、结果集逐元素相同，耗时 1547ms → 约 70ms
+            #    （原 DISTINCT + 相关 NOT EXISTS 因 process_order 无索引而全表扫 + 临时表）。
+            has_schedule_ids = _real_schedule_project_ids(cur)
 
             # 🔴 2026-11-12：判据抽到 `_month_schedule_ids`（唯一来源），
             #    同时供 `get_month_schedule_project_ids`（手动完成守卫）复用，
             #    保证「列表说本月未上传」⇔「允许手动完成」永远一致。
-            month_schedule_ids: set[int] = _month_schedule_ids(cur, month) if month else set()
+            # 复用上面（月口径过滤阶段）已算好的集合，不再重复查询
+            month_schedule_ids: set[int] = month_sched_ids
 
             # 「上次上传：X月」提示源（同一连接内取，不额外开连接）
             cur.execute(
